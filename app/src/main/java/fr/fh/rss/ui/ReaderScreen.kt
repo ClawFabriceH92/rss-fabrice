@@ -244,8 +244,12 @@ fun EcranLecteur(
         // l'ajoute déjà en tête, on évite de l'afficher deux fois.
         val contenuSansTitre = TitreContenu.retirerTitreDuplique(contenu, courant.title)
         // Le HTML vient d'un tiers : liste blanche avant toute injection, images
-        // HTTPS seulement, liens rendus absolus (voir AssainisseurHtml).
-        val contenuPropre = AssainisseurHtml.nettoyer(contenuSansTitre, courant.url)
+        // HTTPS seulement, liens rendus absolus (voir AssainisseurHtml). Le
+        // résultat est mémorisé : marquer l'article lu réémet la fiche et ne
+        // doit pas relancer l'analyse jsoup à chaque recomposition.
+        val contenuPropre = remember(contenuSansTitre, courant.url) {
+            AssainisseurHtml.nettoyer(contenuSansTitre, courant.url)
+        }
 
         val html = buildString {
             append("<!doctype html><html><head>")

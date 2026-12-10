@@ -1,5 +1,6 @@
 import java.io.File
 import java.util.Base64
+import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -25,9 +26,23 @@ fun releaseKeystore(): File? {
     return candidats.firstOrNull { it.exists() }
 }
 
-/** Une variable d'environnement vide (secret GitHub non renseigné) compte comme absente. */
-fun secret(nom: String, defaut: String): String =
-    System.getenv(nom)?.takeIf { it.isNotBlank() } ?: defaut
+/**
+ * Secret de signature : variable d'environnement prioritaire, puis
+ * `local.properties` (jamais versionné). Aucune valeur par défaut : un secret
+ * en clair dans un dépôt public rendrait toute copie du keystore suffisante
+ * pour signer une fausse mise à jour.
+ */
+fun secret(nom: String): String? {
+    System.getenv(nom)?.takeIf { it.isNotBlank() }?.let { return it }
+    val local = rootProject.file("local.properties")
+    if (!local.exists()) return null
+    return try {
+        Properties().apply { local.inputStream().use { load(it) } }
+            .getProperty(nom)?.takeIf { it.isNotBlank() }
+    } catch (e: Exception) {
+        null
+    }
+}
 
 android {
     namespace = "fr.fh.rss"
@@ -43,13 +58,32 @@ android {
     }
 
     val ks = releaseKeystore()
-    if (ks != null) {
+    val motDePasseKeystore = secret("RSSFABRICE_KEYSTORE_PASSWORD")
+    val motDePasseCle = secret("RSSFABRICE_KEY_PASSWORD")
+    val alias = secret("RSSFABRICE_KEY_ALIAS") ?: "rssfabrice"
+    val signatureDisponible = ks != null && motDePasseKeystore != null && motDePasseCle != null
+
+    if (ks != null && !signatureDisponible) {
+        // Échec explicite seulement quand une release est demandée : compiler en
+        // debug ou lancer les tests ne doit pas dépendre des secrets de signature.
+        val releaseDemandee = gradle.startParameter.taskNames
+            .any { it.contains("Release", ignoreCase = true) }
+        if (releaseDemandee) {
+            throw org.gradle.api.GradleException(
+                "Signature release impossible : renseigne RSSFABRICE_KEYSTORE_PASSWORD et " +
+                    "RSSFABRICE_KEY_PASSWORD (variables d'environnement ou local.properties).",
+            )
+        }
+        logger.warn("Signature release désactivée : mots de passe du keystore absents.")
+    }
+
+    if (ks != null && motDePasseKeystore != null && motDePasseCle != null) {
         signingConfigs {
             create("release") {
                 storeFile = ks
-                storePassword = secret("RSSFABRICE_KEYSTORE_PASSWORD", "***REMOVED***")
-                keyAlias = secret("RSSFABRICE_KEY_ALIAS", "rssfabrice")
-                keyPassword = secret("RSSFABRICE_KEY_PASSWORD", "***REMOVED***")
+                storePassword = motDePasseKeystore
+                keyAlias = alias
+                keyPassword = motDePasseCle
             }
         }
     }
@@ -58,7 +92,7 @@ android {
         release {
             isMinifyEnabled = false
             isShrinkResources = false
-            if (ks != null) signingConfig = signingConfigs.getByName("release")
+            if (signatureDisponible) signingConfig = signingConfigs.getByName("release")
         }
     }
 

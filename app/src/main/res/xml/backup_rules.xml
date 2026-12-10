@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
     Sauvegarde automatique Android 6 à 11 (fullBackupContent).
-    Sauvegardés : la base (abonnements, articles, favoris) et les réglages.
-    Exclus : les fichiers volumineux ou reconstructibles (APK de mise à jour,
-    exports OPML temporaires). Le cache n'est jamais sauvegardé.
+    `allowBackup="false"` : rien ne part dans la sauvegarde cloud ni dans le
+    transfert d'appareil. En particulier, la base des articles (abonnements,
+    titres, textes lus) ne quitte pas le téléphone, comme l'affirme l'écran
+    Réglages. L'export OPML reste le seul moyen de transférer ses sources.
 -->
 <full-backup-content>
-    <include domain="database" path="." />
-    <include domain="file" path="datastore/" />
-    <exclude domain="file" path="updates/" />
-    <exclude domain="file" path="exports/" />
+    <exclude domain="database" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="sharedpref" path="." />
 </full-backup-content>

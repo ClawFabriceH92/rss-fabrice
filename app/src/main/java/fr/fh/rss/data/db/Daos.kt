@@ -185,6 +185,49 @@ interface ArticleDao {
     )
     fun observeSearch(query: String, limit: Int): Flow<List<ArticleLigne>>
 
+    /**
+     * Recherche restreinte au filtre affiché : sans ces variantes, chercher
+     * depuis un dossier ou une source ramenait des résultats de tout le parc
+     * alors que le titre de l'écran restait celui de la sélection.
+     */
+    @Query(
+        "SELECT id, feedId, title, url, author, publishedAt, imageUrl, isRead, isStarred, " +
+            "substr(COALESCE(textContent, summaryHtml, ''), 1, 400) AS extrait " +
+            "FROM articles WHERE isRead = 0 AND id IN " +
+            "(SELECT rowid FROM articles_fts WHERE articles_fts MATCH :query) " +
+            "ORDER BY publishedAt DESC LIMIT :limit",
+    )
+    fun observeSearchUnread(query: String, limit: Int): Flow<List<ArticleLigne>>
+
+    @Query(
+        "SELECT id, feedId, title, url, author, publishedAt, imageUrl, isRead, isStarred, " +
+            "substr(COALESCE(textContent, summaryHtml, ''), 1, 400) AS extrait " +
+            "FROM articles WHERE isStarred = 1 AND id IN " +
+            "(SELECT rowid FROM articles_fts WHERE articles_fts MATCH :query) " +
+            "ORDER BY publishedAt DESC LIMIT :limit",
+    )
+    fun observeSearchStarred(query: String, limit: Int): Flow<List<ArticleLigne>>
+
+    @Query(
+        "SELECT id, feedId, title, url, author, publishedAt, imageUrl, isRead, isStarred, " +
+            "substr(COALESCE(textContent, summaryHtml, ''), 1, 400) AS extrait " +
+            "FROM articles WHERE feedId = :feedId AND id IN " +
+            "(SELECT rowid FROM articles_fts WHERE articles_fts MATCH :query) " +
+            "ORDER BY publishedAt DESC LIMIT :limit",
+    )
+    fun observeSearchByFeed(feedId: Long, query: String, limit: Int): Flow<List<ArticleLigne>>
+
+    @Query(
+        "SELECT a.id, a.feedId, a.title, a.url, a.author, a.publishedAt, a.imageUrl, " +
+            "a.isRead, a.isStarred, " +
+            "substr(COALESCE(a.textContent, a.summaryHtml, ''), 1, 400) AS extrait " +
+            "FROM articles a JOIN feeds f ON f.id = a.feedId " +
+            "WHERE f.folderId = :folderId AND a.id IN " +
+            "(SELECT rowid FROM articles_fts WHERE articles_fts MATCH :query) " +
+            "ORDER BY a.publishedAt DESC LIMIT :limit",
+    )
+    fun observeSearchByFolder(folderId: Long, query: String, limit: Int): Flow<List<ArticleLigne>>
+
     @Query("SELECT * FROM articles WHERE id = :id")
     fun observeById(id: Long): Flow<ArticleEntity?>
 
@@ -277,6 +320,16 @@ interface ArticleDao {
             "ORDER BY fetchedAt DESC, publishedAt DESC LIMIT :limite",
     )
     suspend fun titresNonLusDepuis(depuis: Long, limite: Int): List<String>
+
+    /**
+     * Titres des non-lus de tout le parc, pour la synthèse IA : elle ne doit
+     * pas dépendre de l'écran affiché (dossier, source ou favoris).
+     */
+    @Query(
+        "SELECT title FROM articles WHERE isRead = 0 " +
+            "ORDER BY publishedAt DESC LIMIT :limite",
+    )
+    suspend fun titresNonLus(limite: Int): List<String>
 
     /** Purge d'archive : conserve les [keep] plus récents, jamais les favoris. */
     @Query(

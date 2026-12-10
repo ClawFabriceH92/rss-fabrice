@@ -197,6 +197,44 @@ class CollecteFluxTest {
     }
 
     @Test
+    fun `un flux vide est une erreur explicite, pas une reparation`() = runBlocking {
+        val vide = """<?xml version="1.0"?><rss version="2.0"><channel><title>Source</title>
+            </channel></rss>"""
+        val d = depot(Http.Reponse(200, vide, null, null, source.url))
+
+        val bilan = d.depot.refreshAll()
+
+        assertEquals(0, d.feeds.nombre("marquerSucces"))
+        assertEquals(1, d.feeds.nombre("marquerEchec"))
+        assertTrue(bilan.echecs.single().second.contains("flux vide"))
+        // L'adresse n'est pas remplacée par celle d'un flux qui ne publie rien.
+        assertEquals(0, d.feeds.nombre("updateUrl"))
+    }
+
+    @Test
+    fun `une page dont le flux declare est vide ne repare pas la source`() = runBlocking {
+        val page = "<!doctype html><html><head><link rel=\"alternate\" type=\"application/rss+xml\" " +
+            "href=\"/vide.rss\"></head><body>Le site a ete refait</body></html>"
+        val vide = """<?xml version="1.0"?><rss version="2.0"><channel><title>Source</title>
+            </channel></rss>"""
+        val http = HttpParUrl(
+            mapOf(
+                source.url to Http.Reponse(200, page, null, null, source.url),
+                "https://exemple.fr/vide.rss" to
+                    Http.Reponse(200, vide, null, null, "https://exemple.fr/vide.rss"),
+            ),
+        )
+        val d = depotAvec(http)
+
+        val bilan = d.depot.refreshAll()
+
+        assertEquals(0, d.feeds.nombre("marquerSucces"))
+        assertEquals(1, d.feeds.nombre("marquerEchec"))
+        assertEquals(0, d.feeds.nombre("updateUrl"))
+        assertTrue(bilan.echecs.single().second.contains("ce n'est plus un flux"))
+    }
+
+    @Test
     fun `un vrai flux reste une collecte reussie`() = runBlocking {
         val d = depot(Http.Reponse(200, flux, null, null, source.url))
 

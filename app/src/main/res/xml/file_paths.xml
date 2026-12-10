@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+    Seuls les dossiers réellement partagés sont déclarés. Le cache complet ne
+    doit pas être exposé : aucun partage ne l'utilise, et une entrée
+    `<cache-path path="." />` donnerait accès à tous les fichiers temporaires.
+-->
 <paths>
     <files-path name="updates" path="updates/" />
     <files-path name="exports" path="exports/" />
-    <cache-path name="tmp" path="." />
 </paths>

@@ -48,7 +48,7 @@ Lot MVP du cahier des charges (oct. 2026).
 | Base locale | Room 2.6 (SQLite) + table FTS4 |
 | Réglages | DataStore Preferences |
 | Tâches de fond | WorkManager (période minimale 15 min) |
-| Réseau | OkHttp, 4 collectes en parallèle |
+| Réseau | OkHttp, 8 collectes en parallèle |
 | Analyse | jsoup (XML tolérant + HTML), `org.json` (JSON Feed) |
 
 Le dépôt `FeedRepository` ne dépend pas d'Android : l'analyse des flux, l'OPML
@@ -57,7 +57,7 @@ et la recherche sont testés sur JVM.
 ## Tests
 
 ```bash
-./gradlew testDebugUnitTest          # 32 tests, dont l'analyse RSS/Atom/JSON,
+./gradlew testDebugUnitTest          # 285 tests (31 classes), dont l'analyse RSS/Atom/JSON,
                                      # l'OPML, la détection de flux, l'extraction
                                      # du texte, la mise à jour et un garde-fou
                                      # sur res/xml/file_paths.xml

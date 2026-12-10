@@ -51,8 +51,17 @@ class FeedDiscoveryTest {
         assertEquals("https://exemple.fr/feed", FeedDiscovery.normalizeUrl("https://exemple.fr/feed"))
         assertEquals("http://exemple.fr", FeedDiscovery.normalizeUrl("http://exemple.fr"))
         assertEquals("https://exemple.fr", FeedDiscovery.normalizeUrl("feed://exemple.fr"))
+        assertEquals("https://exemple.fr", FeedDiscovery.normalizeUrl("rss://exemple.fr"))
         assertEquals("https://exemple.fr", FeedDiscovery.normalizeUrl("  exemple.fr  "))
         assertEquals("", FeedDiscovery.normalizeUrl("   "))
+        // Une activité exportée peut recevoir n'importe quel schéma : il ne doit
+        // jamais se transformer en requête réseau.
+        assertEquals("", FeedDiscovery.normalizeUrl("file:///etc/passwd"))
+        assertEquals("", FeedDiscovery.normalizeUrl("intent://scan/#Intent;scheme=zxing;end"))
+        assertEquals("", FeedDiscovery.normalizeUrl("javascript:alert(1)"))
+        assertEquals("", FeedDiscovery.normalizeUrl("https://"))
+        // Un hôte avec un port reste une adresse, pas un schéma.
+        assertEquals("https://exemple.fr:8080/feed", FeedDiscovery.normalizeUrl("exemple.fr:8080/feed"))
     }
 
     @Test

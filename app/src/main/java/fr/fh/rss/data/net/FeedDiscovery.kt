@@ -52,13 +52,35 @@ object FeedDiscovery {
         return page == null || flux < page
     }
 
+    /**
+     * Normalise une adresse de flux. N'accepte que http(s), `feed://` et
+     * `rss://` : une activité exportée peut recevoir n'importe quel schéma
+     * (`file:`, `intent:`, `content:`), qui ne doit jamais devenir une requête.
+     * Renvoie une chaîne vide pour un schéma inconnu ou un hôte absent.
+     */
     fun normalizeUrl(saisie: String): String {
         val net = saisie.trim()
-        return when {
-            net.isEmpty() -> ""
+        if (net.isEmpty()) return ""
+
+        val avant = net.substringBefore(':', "")
+        val apres = net.substringAfter(':', "")
+        val ressembleASchema = avant.isNotEmpty() &&
+            avant.matches(Regex("[a-zA-Z][a-zA-Z0-9+.-]*")) &&
+            avant.none { it == '.' } &&
+            apres.firstOrNull()?.isDigit() != true
+
+        val url = when {
             net.startsWith("http://") || net.startsWith("https://") -> net
-            net.startsWith("feed://") -> "https://" + net.removePrefix("feed://")
+            ressembleASchema -> when (avant.lowercase()) {
+                "feed", "rss" -> "https://" + apres.removePrefix("//")
+                else -> return ""
+            }
             else -> "https://$net"
         }
+        return runCatching { java.net.URI(url) }
+            .getOrNull()
+            ?.takeIf { !it.host.isNullOrBlank() }
+            ?.toString()
+            .orEmpty()
     }
 }

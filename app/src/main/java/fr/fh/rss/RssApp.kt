@@ -8,11 +8,35 @@ import fr.fh.rss.data.SettingsRepository
 import fr.fh.rss.data.db.AppDatabase
 import fr.fh.rss.data.net.Http
 import fr.fh.rss.data.net.Reseau
+import fr.fh.rss.work.RefreshScheduler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 class RssApp : Application() {
 
     val container: AppContainer by lazy { AppContainer(this) }
+
+    override fun onCreate() {
+        super.onCreate()
+        // WorkManager oublie ses tâches après une restauration ou une remise à
+        // zéro de ses données. Sans ce rappel, la veille périodique s'arrêtait
+        // en silence alors que le réglage restait activé. L'appel est idempotent
+        // (enqueueUniquePeriodicWork avec ExistingPeriodicWorkPolicy.UPDATE).
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            runCatching {
+                val reglages = container.settings.flow.first()
+                RefreshScheduler.programmer(
+                    this@RssApp,
+                    reglages.collectePeriodique,
+                    reglages.intervalleMinutes,
+                    reglages.wifiUniquement,
+                )
+            }
+        }
+    }
 }
 
 /** Injection simple : une seule instance de chaque brique, sans framework. */

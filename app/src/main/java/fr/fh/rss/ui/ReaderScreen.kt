@@ -3,10 +3,15 @@ package fr.fh.rss.ui
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.text.TextUtils
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import fr.fh.rss.data.Avertissements
 import fr.fh.rss.data.TailleTexte
+import fr.fh.rss.data.net.AssainisseurHtml
 import fr.fh.rss.data.net.TitreContenu
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -238,6 +243,9 @@ fun EcranLecteur(
         // Beaucoup de flux commencent par le titre de l'article : le lecteur
         // l'ajoute déjà en tête, on évite de l'afficher deux fois.
         val contenuSansTitre = TitreContenu.retirerTitreDuplique(contenu, courant.title)
+        // Le HTML vient d'un tiers : liste blanche avant toute injection, images
+        // HTTPS seulement, liens rendus absolus (voir AssainisseurHtml).
+        val contenuPropre = AssainisseurHtml.nettoyer(contenuSansTitre, courant.url)
 
         val html = buildString {
             append("<!doctype html><html><head>")
@@ -275,7 +283,7 @@ fun EcranLecteur(
                 append(TextUtils.htmlEncode(resumeLocal).replace("\n", "<br>"))
                 append("</div>")
             }
-            append(contenuSansTitre)
+            append(contenuPropre)
             append("</body></html>")
         }
 
@@ -361,7 +369,45 @@ private fun creerWebView(contexte: Context): WebView = WebView(contexte).apply {
     settings.loadsImagesAutomatically = true
     settings.allowFileAccess = false
     settings.allowContentAccess = false
+    // Le HTML nettoyé ne référence que des images HTTPS : aucun contenu mixte
+    // ne doit être chargé, même si un flux y parvient.
+    settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+    settings.javaScriptCanOpenWindowsAutomatically = false
     setBackgroundColor(android.graphics.Color.TRANSPARENT)
+    webViewClient = ClientLecteur(contexte)
+}
+
+/**
+ * Toute navigation est interceptée : un lien http(s) part vers le navigateur
+ * externe (comme l'annonce le README), tout autre schéma est bloqué. Sans
+ * cela, un lien cliqué remplaçait l'article dans la WebView, sans barre
+ * d'adresse et sans retour possible vers la lecture.
+ */
+private class ClientLecteur(private val contexte: Context) : WebViewClient() {
+
+    override fun shouldOverrideUrlLoading(
+        view: WebView?,
+        request: WebResourceRequest?,
+    ): Boolean {
+        val url = request?.url ?: return true
+        when (url.scheme?.lowercase()) {
+            "http", "https" -> ouvrirDansNavigateur(contexte, url)
+        }
+        // Jamais de navigation interne, même pour http(s) : l'article reste affiché.
+        return true
+    }
+}
+
+private fun ouvrirDansNavigateur(contexte: Context, url: Uri) {
+    try {
+        contexte.startActivity(
+            Intent(Intent.ACTION_VIEW, url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    } catch (_: ActivityNotFoundException) {
+        // Aucun navigateur : le lien reste sans effet plutôt que de faire tomber l'application.
+    } catch (_: RuntimeException) {
+        // Adresse inexploitable (intent invalide) : même silence.
+    }
 }
 
 private fun hex(argb: Int): String = String.format("%06X", 0xFFFFFF and argb)

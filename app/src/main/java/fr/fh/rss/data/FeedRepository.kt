@@ -1,9 +1,9 @@
 package fr.fh.rss.data
 
-import fr.fh.rss.BuildConfig
 import fr.fh.rss.data.db.ArticleDao
 import fr.fh.rss.data.db.ArticleEntity
 import fr.fh.rss.data.db.ArticleFts
+import fr.fh.rss.data.db.ArticleLigne
 import fr.fh.rss.data.db.FeedDao
 import fr.fh.rss.data.db.FeedEntity
 import fr.fh.rss.data.db.FolderDao
@@ -20,6 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -43,8 +44,15 @@ class FeedRepository(
     private val reseauDisponible: () -> Boolean = { true },
 ) {
 
-    /** [lues] : sources que le fichier contenait (0 = fichier sans aucune source reconnue). */
+    /** [lues] : entrées du fichier (0 = fichier sans aucune source reconnue). */
     data class ImportResult(val sources: Int, val dossiers: Int, val lues: Int = 0)
+
+    /** Flux trouvé pour une adresse, avec la réponse HTTP qui l'a servi. */
+    internal data class FluxResolu(
+        val url: String,
+        val reponse: Http.Reponse,
+        val flux: ParsedFeed,
+    )
 
     private companion object {
         /** Plafond du texte conservé pour un article (aligné sur l'enregistrement). */
@@ -60,45 +68,27 @@ class FeedRepository(
 
             feedDao.byUrl(normalisee)?.let { return@withContext AddResult.Already(it.title) }
 
-            val candidats = mutableListOf(normalisee)
             val premier = runCatching { http.get(normalisee) }
-            val premierCorps = premier.getOrNull()?.takeIf { it.ok }?.body
+            val reponse = premier.getOrNull()
+            // Un seul chemin de résolution : flux direct, puis flux déclaré par
+            // la page ou adresses habituelles, avec la même règle « au moins un
+            // article » que la réparation et la vérification des suggestions.
+            val resolu = reponse?.let { resoudreFlux(normalisee, it, minItems = 1) }
 
-            var flux: ParsedFeed? = null
-            var urlRetenue = normalisee
-
-            if (premierCorps != null) {
-                if (FeedDiscovery.looksLikeFeed(premierCorps)) {
-                    flux = runCatching { FeedParser.parse(normalisee, premierCorps) }.getOrNull()
-                } else {
-                    // Page web : on cherche le flux déclaré puis les adresses habituelles.
-                    candidats.clear()
-                    candidats += FeedDiscovery.fromHtml(premierCorps, normalisee)
-                    candidats += FeedDiscovery.candidates(normalisee)
-                    for (candidat in candidats.distinct()) {
-                        val corps = runCatching { http.get(candidat) }.getOrNull()
-                            ?.takeIf { it.ok }?.body ?: continue
-                        if (!FeedDiscovery.looksLikeFeed(corps)) continue
-                        val essai = runCatching { FeedParser.parse(candidat, corps) }.getOrNull()
-                        if (essai != null && essai.items.isNotEmpty()) {
-                            flux = essai
-                            urlRetenue = candidat
-                            break
-                        }
-                    }
+            if (resolu == null) {
+                val raison = when {
+                    reponse == null ->
+                        "connexion impossible (${premier.exceptionOrNull()?.message ?: "réponse absente"})"
+                    !reponse.ok -> "connexion impossible (HTTP ${reponse.code})"
+                    FeedDiscovery.looksLikeFeed(reponse.body.orEmpty()) ->
+                        "flux vide : aucun article lisible"
+                    else -> "aucun flux trouvé à cette adresse"
                 }
-            }
-
-            val obtenu = flux
-            if (obtenu == null) {
-                val raison = premier.exceptionOrNull()?.let { "connexion impossible (${it.message})" }
-                    ?: "aucun flux trouvé à cette adresse"
                 return@withContext AddResult.Failed(raison)
             }
-            if (obtenu.items.isEmpty()) {
-                return@withContext AddResult.Failed("flux vide : aucun article lisible")
-            }
 
+            val obtenu = resolu.flux
+            val urlRetenue = resolu.url
             if (feedDao.byUrl(urlRetenue) != null) {
                 return@withContext AddResult.Already(obtenu.title)
             }
@@ -142,7 +132,7 @@ class FeedRepository(
                 publishedAt = item.publishedAt,
                 summaryHtml = item.summaryHtml,
                 contentHtml = item.contentHtml,
-                textContent = texte.take(200_000),
+                textContent = texte.take(MAX_TEXTE),
                 imageUrl = item.imageUrl,
                 dedupHash = empreinte(item.title.lowercase() + "|" + (item.url ?: "")),
             )
@@ -176,20 +166,40 @@ class FeedRepository(
     }
 
     /**
-     * Le site répond une page HTML à l'adresse du flux (site migré, page de
-     * connexion, réorganisation) : on cherche le flux que la page déclare, puis
-     * les adresses habituelles. Renvoie l'adresse et la réponse du flux
-     * retrouvé, ou null si la page n'en désigne aucun.
+     * Résout une adresse vers un flux, quel que soit le chemin d'appel (ajout,
+     * réparation en collecte, vérification d'une suggestion). Le HTML d'une
+     * page est fouillé (`rel=alternate`, puis adresses habituelles) et chaque
+     * candidat doit réellement contenir au moins [minItems] article : un flux
+     * vide n'est pas un flux réparé.
+     *
+     * [maxCandidats] borne le nombre de requêtes (les suggestions se contentent
+     * de dix essais, l'ajout manuel n'est pas limité).
      */
-    private suspend fun retrouverFlux(url: String, pageHtml: String): Pair<String, Http.Reponse>? {
-        val candidats = (FeedDiscovery.fromHtml(pageHtml, url) + FeedDiscovery.candidates(url))
+    private suspend fun resoudreFlux(
+        url: String,
+        reponse: Http.Reponse,
+        minItems: Int,
+        maxCandidats: Int = Int.MAX_VALUE,
+    ): FluxResolu? {
+        val corps = reponse.body ?: return null
+        if (!reponse.ok) return null
+
+        if (FeedDiscovery.looksLikeFeed(corps)) {
+            val flux = runCatching { FeedParser.parse(url, corps) }.getOrNull() ?: return null
+            return if (flux.items.size >= minItems) FluxResolu(url, reponse, flux) else null
+        }
+
+        val base = reponse.urlFinale?.takeIf { it.startsWith("http") } ?: url
+        val candidats = (FeedDiscovery.fromHtml(corps, base) + FeedDiscovery.candidates(base))
             .distinct()
             .filter { it != url }
+            .take(maxCandidats)
         for (candidat in candidats) {
             val essai = runCatching { http.get(candidat) }.getOrNull() ?: continue
-            val corps = essai.body ?: continue
-            if (!essai.ok || !FeedDiscovery.looksLikeFeed(corps)) continue
-            return candidat to essai
+            val corpsEssai = essai.body ?: continue
+            if (!essai.ok || !FeedDiscovery.looksLikeFeed(corpsEssai)) continue
+            val flux = runCatching { FeedParser.parse(candidat, corpsEssai) }.getOrNull() ?: continue
+            if (flux.items.size >= minItems) return FluxResolu(candidat, essai, flux)
         }
         return null
     }
@@ -204,21 +214,26 @@ class FeedRepository(
         if (!reponse.ok) {
             throw IOException("HTTP ${reponse.code}")
         }
-        var corps = reponse.body ?: throw IOException("réponse vide")
-        var urlFlux = feed.url
+        val corpsInitial = reponse.body ?: throw IOException("réponse vide")
 
         // Une page HTML (connexion, site migré) répond 200 mais n'est pas un flux :
         // sans ce garde-fou la collecte « réussirait » à vide, à jamais. Avant de
         // déclarer la source en erreur, on cherche le flux que la page désigne :
         // la source se répare alors toute seule (demande Fabrice 09/11/2026).
-        if (!FeedDiscovery.looksLikeFeed(corps)) {
-            val retrouve = retrouverFlux(feed.url, corps)
-                ?: throw IOException("ce n'est plus un flux (la page répond du HTML)")
-            urlFlux = retrouve.first
-            reponse = retrouve.second
-            corps = reponse.body.orEmpty()
+        // Un flux vide est une erreur explicite, comme à l'ajout.
+        val resolu = resoudreFlux(feed.url, reponse, minItems = 1)
+        if (resolu == null) {
+            throw IOException(
+                if (FeedDiscovery.looksLikeFeed(corpsInitial)) {
+                    "flux vide : aucun article lisible"
+                } else {
+                    "ce n'est plus un flux (la page répond du HTML)"
+                },
+            )
         }
-        val flux = FeedParser.parse(urlFlux, corps)
+        val flux = resolu.flux
+        val urlFlux = resolu.url
+        reponse = resolu.reponse
 
         // Redirection permanente, ou flux retrouvé depuis une page HTML : on retient
         // l'adresse qui donne réellement un flux pour les prochaines collectes.
@@ -413,59 +428,25 @@ class FeedRepository(
         }
         val corps = reponse.body.orEmpty()
 
-        if (FeedDiscovery.looksLikeFeed(corps)) {
-            return propositionDepuisFlux(normalisee, corps, nom)
-        }
-        // C'est une page : on cherche le flux qu'elle déclare, puis les adresses habituelles.
-        return decouvrirFlux(normalisee, corps, reponse.urlFinale, nom)
-            ?: SuggestionsSources.Proposition(
-                nom, normalisee, SuggestionsSources.Etat.SANS_FLUX,
-                detail = "aucun flux trouvé sur ce site",
-            )
-    }
-
-    private fun propositionDepuisFlux(
-        url: String,
-        corps: String,
-        nom: String,
-    ): SuggestionsSources.Proposition {
-        val flux = runCatching { FeedParser.parse(url, corps) }.getOrNull()
-            ?: return SuggestionsSources.Proposition(
-                nom, url, SuggestionsSources.Etat.SANS_FLUX, detail = "flux illisible",
-            )
-        if (flux.items.isEmpty()) {
+        // Même résolution que l'ajout et la réparation, avec au plus dix
+        // candidats : un flux vide n'est pas une proposition retenue.
+        val resolu = resoudreFlux(normalisee, reponse, minItems = 1, maxCandidats = 10)
+        if (resolu == null) {
             return SuggestionsSources.Proposition(
-                nom, url, SuggestionsSources.Etat.SANS_FLUX, detail = "flux sans article",
+                nom, normalisee, SuggestionsSources.Etat.SANS_FLUX,
+                detail = if (FeedDiscovery.looksLikeFeed(corps)) {
+                    "flux sans article"
+                } else {
+                    "aucun flux trouvé sur ce site"
+                },
             )
         }
         return SuggestionsSources.Proposition(
-            nom = flux.title.ifBlank { nom },
-            url = url,
+            nom = resolu.flux.title.ifBlank { nom },
+            url = resolu.url,
             etat = SuggestionsSources.Etat.PROPOSE,
-            articles = flux.items.size,
+            articles = resolu.flux.items.size,
         )
-    }
-
-    /** Flux d'un site : liens `<link rel=alternate>` de la page, puis adresses habituelles. */
-    private suspend fun decouvrirFlux(
-        page: String,
-        corpsPage: String,
-        urlFinale: String?,
-        nom: String,
-    ): SuggestionsSources.Proposition? {
-        val base = urlFinale?.takeIf { it.startsWith("http") } ?: page
-        val candidats = buildList {
-            addAll(FeedDiscovery.fromHtml(corpsPage, base))
-            addAll(FeedDiscovery.candidates(base))
-        }.distinct().filter { it != page }
-        for (candidat in candidats.take(10)) {
-            val essai = runCatching { http.get(candidat) }.getOrNull() ?: continue
-            val corps = essai.body ?: continue
-            if (!essai.ok || !FeedDiscovery.looksLikeFeed(corps)) continue
-            val proposition = propositionDepuisFlux(candidat, corps, nom)
-            if (proposition.retenue) return proposition
-        }
-        return null
     }
 
     // --------------------------------------------------------------- OPML
@@ -620,6 +601,10 @@ class FeedRepository(
     suspend fun titresNonLusDepuis(depuis: Long, limite: Int = 3): List<String> =
         runCatching { articleDao.titresNonLusDepuis(depuis, limite) }.getOrDefault(emptyList())
 
+    /** Titres des non-lus de tout le parc : la synthèse ne dépend pas de l'écran affiché. */
+    suspend fun titresNonLus(limite: Int = 80): List<String> =
+        runCatching { articleDao.titresNonLus(limite) }.getOrDefault(emptyList())
+
     suspend fun trimArchive() {
         val limite = archiveMax()
         runCatching {
@@ -746,8 +731,17 @@ class FeedRepository(
 
     fun observeArticle(id: Long) = articleDao.observeById(id)
 
-    fun observeSearch(saisie: String, limit: Int = 300) =
-        articleDao.observeSearch(ftsQuery(saisie), limit)
+    /** Recherche FTS, restreinte au filtre affiché (dossier, source, non-lus, favoris). */
+    fun observeSearch(saisie: String, filtre: Filtre = Filtre.Tous, limit: Int = 300): Flow<List<ArticleLigne>> {
+        val query = ftsQuery(saisie)
+        return when (filtre) {
+            Filtre.Tous -> articleDao.observeSearch(query, limit)
+            Filtre.NonLus -> articleDao.observeSearchUnread(query, limit)
+            Filtre.Favoris -> articleDao.observeSearchStarred(query, limit)
+            is Filtre.Flux -> articleDao.observeSearchByFeed(filtre.id, query, limit)
+            is Filtre.Dossier -> articleDao.observeSearchByFolder(filtre.id, query, limit)
+        }
+    }
 
     fun observeArticles(filtre: Filtre, limit: Int = 500) = when (filtre) {
         Filtre.Tous -> articleDao.observeAll(limit)
@@ -763,6 +757,4 @@ class FeedRepository(
 
     /** Toutes les sources en base, pour les fonctions qui ont besoin de la liste complète. */
     suspend fun toutesLesSources(): List<FeedEntity> = feedDao.all()
-
-    fun userAgent(): String = "RSSbyFabriceHeuvrard/${BuildConfig.VERSION_NAME} (Android)"
 }

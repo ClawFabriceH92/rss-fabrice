@@ -124,7 +124,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
             .flatMapLatest { (sel, requete, limite) ->
                 if (requete.isBlank()) depot.observeArticles(sel.filtre, limite)
-                else depot.observeSearch(requete, limite)
+                // La recherche suit le filtre affiché : chercher depuis un dossier
+                // ne doit pas ramener les résultats de tout le parc.
+                else depot.observeSearch(requete, sel.filtre, limite)
             }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
@@ -153,8 +155,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             .flowOn(Dispatchers.Default)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
+    /** Une collecte tourne (visible ou silencieuse) : garde-fou de réentrance. */
+    private val _collecteActive = MutableStateFlow(false)
+
+    /** Collecte visible : seule à piloter le bandeau et le tirer-pour-actualiser. */
     private val _enCours = MutableStateFlow(false)
     val enCours: StateFlow<Boolean> = _enCours.asStateFlow()
+
+    /** Ajout d'un flux en cours : état distinct, sinon l'écran annonce « Collecte en cours ». */
+    private val _ajoutEnCours = MutableStateFlow(false)
+    val ajoutEnCours: StateFlow<Boolean> = _ajoutEnCours.asStateFlow()
+
+    /** Import OPML en cours : la collecte qu'il déclenche ensuite a son propre état. */
+    private val _importEnCours = MutableStateFlow(false)
+    val importEnCours: StateFlow<Boolean> = _importEnCours.asStateFlow()
 
     /** Avancement de la collecte : sources traitées / sources à traiter. */
     private val _progres = MutableStateFlow<ProgresCollecte?>(null)
@@ -280,22 +294,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * Collecte systématique au lancement, puis à la demande. Une actualisation
      * demandée par l'utilisateur passe [ignorerRepos] à vrai : elle réinterroge
      * aussi les sources au repos ; la collecte automatique les laisse tranquilles.
+     *
+     * [silencieux] : collecte de lancement ou conséquence d'un import OPML —
+     * ni bandeau de progression ni pastille de bilan, pour ne pas donner
+     * l'impression d'une action demandée par l'utilisateur.
      */
     fun rafraichir(silencieux: Boolean = false, ignorerRepos: Boolean = false) {
-        if (_enCours.value) return
+        if (_collecteActive.value) return
         viewModelScope.launch {
-            _enCours.value = true
-            _dernierBilan.value = null
-            _progres.value = ProgresCollecte(0, 0)
+            _collecteActive.value = true
+            _enCours.value = !silencieux
+            if (!silencieux) {
+                _dernierBilan.value = null
+                _progres.value = ProgresCollecte(0, 0)
+            }
             val bilan = runCatching {
                 depot.refreshAll(
                     ignorerRepos = ignorerRepos,
                     onProgres = { faits, total ->
-                        _progres.value = ProgresCollecte(faits, total)
+                        if (!silencieux) _progres.value = ProgresCollecte(faits, total)
                     },
                 )
             }.getOrElse { RefreshSummary(echecs = listOf("collecte" to (it.message ?: "erreur"))) }
             _enCours.value = false
+            _collecteActive.value = false
             _progres.value = null
             // Le succès passe par la pastille animée ; la barre de messages est
             // réservée aux échecs, pour ne pas dire deux fois la même chose.
@@ -312,7 +334,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 else -> "${bilan.echecs.size} source(s) en échec : " +
                     bilan.echecs.take(2).joinToString(", ") { "${it.first} (${it.second})" }
             }
-            _dernierBilan.value = bilan
+            _dernierBilan.value = if (silencieux) _dernierBilan.value else bilan
         }
     }
 
@@ -333,17 +355,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         viewModelScope.launch {
-            _enCours.value = true
-            val resultat = depot.addFeed(url, dossierId)
-            _enCours.value = false
-            _message.value = when (resultat) {
-                is AddResult.Added ->
-                    "« ${resultat.title} » ajouté (${resultat.count} article(s))."
-                is AddResult.Already -> "« ${resultat.title} » est déjà dans vos sources."
-                is AddResult.Failed -> "Ajout impossible : ${resultat.message}"
-            }
-            if (_selection.value.filtre !in VUES_D_ENSEMBLE) {
-                _selection.value = SELECTION_PAR_DEFAUT
+            _ajoutEnCours.value = true
+            try {
+                val resultat = depot.addFeed(url, dossierId)
+                _message.value = when (resultat) {
+                    is AddResult.Added ->
+                        "« ${resultat.title} » ajouté (${resultat.count} article(s))."
+                    is AddResult.Already -> "« ${resultat.title} » est déjà dans vos sources."
+                    is AddResult.Failed -> "Ajout impossible : ${resultat.message}"
+                }
+                if (_selection.value.filtre !in VUES_D_ENSEMBLE) {
+                    _selection.value = SELECTION_PAR_DEFAUT
+                }
+            } finally {
+                _ajoutEnCours.value = false
             }
         }
     }
@@ -642,9 +667,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun importerOpml(contenu: String) {
         viewModelScope.launch {
-            _enCours.value = true
-            val bilan = runCatching { depot.importOpml(contenu) }
-            _enCours.value = false
+            _importEnCours.value = true
+            val bilan = try {
+                runCatching { depot.importOpml(contenu) }
+            } finally {
+                _importEnCours.value = false
+            }
             val resultat = bilan.getOrNull()
             _message.value = when {
                 resultat == null -> Avertissements.OPML_ILLISIBLE
@@ -687,14 +715,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Nouvel essai sur toutes les sources en échec, une par une. */
     fun reessayerToutesLesSources(feedIds: List<Long>) {
         if (feedIds.isEmpty()) return
-        if (_enCours.value) return
+        if (_collecteActive.value) return
         viewModelScope.launch {
+            _collecteActive.value = true
             _enCours.value = true
             var reussies = 0
             for (id in feedIds) {
                 runCatching { depot.refreshById(id) }.onSuccess { reussies++ }
             }
             _enCours.value = false
+            _collecteActive.value = false
             _message.value = when (reussies) {
                 feedIds.size -> "Toutes les sources répondent à nouveau."
                 0 -> "Aucune source n'a répondu."
@@ -770,16 +800,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Synthèse des titres non lus par le modèle local. */
     fun syntheseNonLus() {
         if (_iaEnCours.value) return
-        val nonLus = articles.value.filter { !it.isRead }.take(80)
-        if (nonLus.isEmpty()) {
-            _message.value = "Aucun article non lu à synthétiser."
-            return
-        }
         _iaEnCours.value = true
         _synthese.value = null
         viewModelScope.launch {
             val courant = reglages.value
-            val contenu = nonLus.joinToString("\n") { "- ${it.title}" }
+            // Tout le parc, pas la liste affichée : depuis un dossier, la
+            // « synthèse des non-lus » ne doit pas se limiter à ce dossier.
+            val titres = depot.titresNonLus(80)
+            if (titres.isEmpty()) {
+                _iaEnCours.value = false
+                _message.value = "Aucun article non lu à synthétiser."
+                return@launch
+            }
+            val contenu = titres.joinToString("\n") { "- $it" }
             try {
                 val texte = ollama.demander(
                     base = courant.ollamaUrl,

@@ -148,11 +148,11 @@ le tiroir.
   XML), aux adresses finissant par `.rss`, `.atom` ou `.xml`, et aux schémas
   `feed://` et `rss://`. Pour s'abonner à un site ordinaire, le partager vers
   l'application (menu Partager du navigateur).
-- **Sauvegarde Android** : la base et les réglages sont repris par la
-  sauvegarde automatique et le transfert d'appareil (`backup_rules.xml`,
-  `data_extraction_rules.xml`) ; les APK de mise à jour et les exports OPML
-  temporaires sont exclus. La sauvegarde cloud est limitée à environ 25 Mo : au-delà,
-  le système la saute. L'export OPML reste la sauvegarde des abonnements.
+- **Sauvegarde Android** : désactivée (`allowBackup="false"`). La base des
+  articles et les réglages ne quittent pas le téléphone, ni par la sauvegarde
+  cloud ni par le transfert d'appareil ; `backup_rules.xml` et
+  `data_extraction_rules.xml` excluent tout par sécurité. L'export OPML reste
+  le seul moyen de transférer ses abonnements.
 - Les exports OPML temporaires (`files/exports`) sont purgés : les deux plus
   récents seulement sont conservés.
 
